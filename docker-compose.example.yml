@@ -1,0 +1,14 @@
+# Example single-host sidecar deployment pairing SGLang/vLLM with herlive-gateway.
+# Both containers share network loopback so prefix expansion has zero WAN overhead.
+services:
+  herlive-gateway:
+    build: .
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      HERLIVE_GATEWAY_BACKEND: sglang
+      HERLIVE_GATEWAY_UPSTREAM_URL: http://127.0.0.1:30000/v1
+      HERLIVE_GATEWAY_MODEL: qwen4-35b-a3b
+      HERLIVE_GATEWAY_VRAM_TIER: 32gb+
+      HERLIVE_GATEWAY_PORT: 8080
+      HERLIVE_GATEWAY_API_KEY: ${HERLIVE_GATEWAY_API_KEY:?set HERLIVE_GATEWAY_API_KEY}

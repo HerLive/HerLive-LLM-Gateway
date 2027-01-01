@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 BackendKind = Literal["sglang", "vllm", "strata", "openai_chat", "openai_responses"]
 VramTier = Literal["24gb", "32gb+", "custom"]
+ThinkingDialect = Literal["auto", "qwen", "hybrid", "openai_effort", "glm", "none"]
+ToolChoiceWhenThinking = Literal["preserve", "auto"]
+ToolImageMode = Literal["inline", "user_followup"]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -31,6 +35,10 @@ class GatewayConfig:
     max_l2_images: int | None = None
     max_live_image_dim: int = 1248
     strata_legacy_wire: bool = False
+    thinking_dialect: ThinkingDialect = "auto"
+    tool_choice_when_thinking: ToolChoiceWhenThinking = "preserve"
+    tool_image_mode: ToolImageMode = "inline"
+    upstream_extra_body: dict[str, Any] = field(default_factory=dict)
 
     def recommended_max_l2_images(self) -> int:
         if self.max_l2_images is not None:
@@ -58,6 +66,26 @@ class GatewayConfig:
             "openai_responses": "http://127.0.0.1:8000/v1",
         }[backend_raw]
         max_img_env = os.environ.get("HERLIVE_GATEWAY_MAX_L2_IMAGES", "").strip()
+        dialect_raw = os.environ.get("HERLIVE_GATEWAY_THINKING_DIALECT", "auto").strip().lower()
+        if dialect_raw not in ("auto", "qwen", "hybrid", "openai_effort", "glm", "none"):
+            raise ValueError(f"unsupported HERLIVE_GATEWAY_THINKING_DIALECT: {dialect_raw!r}")
+        tc_think_raw = (
+            os.environ.get("HERLIVE_GATEWAY_TOOL_CHOICE_WHEN_THINKING", "preserve").strip().lower()
+        )
+        if tc_think_raw not in ("preserve", "auto"):
+            raise ValueError(
+                f"unsupported HERLIVE_GATEWAY_TOOL_CHOICE_WHEN_THINKING: {tc_think_raw!r}"
+            )
+        tool_img_raw = os.environ.get("HERLIVE_GATEWAY_TOOL_IMAGE_MODE", "inline").strip().lower()
+        if tool_img_raw not in ("inline", "user_followup"):
+            raise ValueError(f"unsupported HERLIVE_GATEWAY_TOOL_IMAGE_MODE: {tool_img_raw!r}")
+        extra_raw = os.environ.get("HERLIVE_GATEWAY_UPSTREAM_EXTRA_JSON", "").strip()
+        extra_body: dict[str, Any] = {}
+        if extra_raw:
+            parsed_extra = json.loads(extra_raw)
+            if not isinstance(parsed_extra, dict):
+                raise ValueError("HERLIVE_GATEWAY_UPSTREAM_EXTRA_JSON must be a JSON object")
+            extra_body = parsed_extra
         return cls(
             backend=backend_raw,  # type: ignore[arg-type]
             upstream_url=os.environ.get("HERLIVE_GATEWAY_UPSTREAM_URL", default_upstream).strip(),
@@ -74,4 +102,8 @@ class GatewayConfig:
             .strip()
             .lower()
             in ("1", "true", "on", "yes"),
+            thinking_dialect=dialect_raw,  # type: ignore[arg-type]
+            tool_choice_when_thinking=tc_think_raw,  # type: ignore[arg-type]
+            tool_image_mode=tool_img_raw,  # type: ignore[arg-type]
+            upstream_extra_body=extra_body,
         )

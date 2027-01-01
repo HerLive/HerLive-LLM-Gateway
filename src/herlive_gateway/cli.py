@@ -45,6 +45,24 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Map prompt_cache/kv_compression to legacy strata_prefix/strata_evict.",
     )
+    serve.add_argument(
+        "--thinking-dialect",
+        choices=("auto", "qwen", "hybrid", "openai_effort", "glm", "none"),
+        default=None,
+        help="How reasoning.effort maps to upstream Chat Completions fields (default: auto)",
+    )
+    serve.add_argument(
+        "--tool-choice-when-thinking",
+        choices=("preserve", "auto"),
+        default=None,
+        help="Downgrade tool_choice=required to auto on thinking turns for vLLM/SGLang",
+    )
+    serve.add_argument(
+        "--tool-image-mode",
+        choices=("inline", "user_followup"),
+        default=None,
+        help="Keep tool-result images inline in role=tool or split into a follow-up user message",
+    )
 
     check = sub.add_parser("check", help="Run the live-responses/v1 conformance suite")
     check.add_argument(
@@ -83,6 +101,12 @@ def main(argv: list[str] | None = None) -> int:
             strata_legacy_wire=bool(args.strata_legacy_wire)
             if args.strata_legacy_wire is not None
             else base.strata_legacy_wire,
+            thinking_dialect=args.thinking_dialect or base.thinking_dialect,
+            tool_choice_when_thinking=(
+                args.tool_choice_when_thinking or base.tool_choice_when_thinking
+            ),
+            tool_image_mode=args.tool_image_mode or base.tool_image_mode,
+            upstream_extra_body=base.upstream_extra_body,
         )
         app = create_app(cfg)
         uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")

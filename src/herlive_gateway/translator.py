@@ -6,7 +6,12 @@ import json
 import time
 from typing import Any
 
-from herlive_gateway.config import BackendKind
+from herlive_gateway.config import (
+    BackendKind,
+    ThinkingDialect,
+    ToolChoiceWhenThinking,
+    ToolImageMode,
+)
 from herlive_gateway.protocol import ResponsesError, new_id
 
 
@@ -57,7 +62,29 @@ def _extract_reasoning_text(item: dict[str, Any]) -> str:
     return "".join(chunks)
 
 
-def responses_to_chat_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
+def _split_tool_images(parts: Any) -> tuple[str, list[dict[str, Any]]]:
+    """Separate text and image parts for Chat backends rejecting multimodal `role: tool`."""
+    if isinstance(parts, str):
+        return parts, []
+    if not isinstance(parts, list):
+        return str(parts or ""), []
+    texts: list[str] = []
+    images: list[dict[str, Any]] = []
+    for part in parts:
+        if isinstance(part, dict) and part.get("type") == "image_url":
+            images.append(part)
+        elif isinstance(part, dict) and isinstance(part.get("text"), str):
+            texts.append(part["text"])
+        elif isinstance(part, str):
+            texts.append(part)
+    return "\n".join(texts) if texts else "[image attached below]", images
+
+
+def responses_to_chat_messages(
+    req: dict[str, Any],
+    *,
+    tool_image_mode: ToolImageMode = "inline",
+) -> list[dict[str, Any]]:
     """Translate Responses `instructions` + `input` into byte-stable Chat Completions messages."""
     messages: list[dict[str, Any]] = []
     instructions = req.get("instructions")
@@ -67,6 +94,7 @@ def responses_to_chat_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
     items = req.get("input") or []
     pending_reasoning: list[str] = []
     pending_calls: list[dict[str, Any]] = []
+    pending_tool_images: list[dict[str, Any]] = []
 
     def _flush_assistant() -> None:
         nonlocal pending_reasoning, pending_calls
@@ -81,16 +109,33 @@ def responses_to_chat_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
         pending_reasoning = []
         pending_calls = []
 
+    def _flush_tool_images() -> None:
+        nonlocal pending_tool_images
+        if not pending_tool_images:
+            return
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Images returned by the preceding tool call(s):"},
+                    *pending_tool_images,
+                ],
+            }
+        )
+        pending_tool_images = []
+
     for item in items:
         if not isinstance(item, dict):
             continue
         itype = item.get("type")
         if itype == "reasoning":
+            _flush_tool_images()
             text = _extract_reasoning_text(item)
             if text:
                 pending_reasoning.append(text)
             continue
         if itype == "function_call":
+            _flush_tool_images()
             call_id = str(item.get("call_id") or item.get("id") or new_id("call"))
             args = item.get("arguments")
             if not isinstance(args, str):
@@ -107,16 +152,17 @@ def responses_to_chat_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
         if itype == "function_call_output":
             _flush_assistant()
             call_id = str(item.get("call_id") or "")
-            raw_out = item.get("output")
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": _normalize_parts(raw_out),
-                }
-            )
+            normalized = _normalize_parts(item.get("output"))
+            if tool_image_mode == "user_followup" and isinstance(normalized, list):
+                text_out, imgs = _split_tool_images(normalized)
+                if imgs:
+                    pending_tool_images.extend(imgs)
+                messages.append({"role": "tool", "tool_call_id": call_id, "content": text_out})
+            else:
+                messages.append({"role": "tool", "tool_call_id": call_id, "content": normalized})
             continue
 
+        _flush_tool_images()
         role = str(item.get("role") or "user")
         if role == "developer":
             role = "system"
@@ -136,6 +182,7 @@ def responses_to_chat_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
         messages.append({"role": role, "content": content})
 
     _flush_assistant()
+    _flush_tool_images()
     return messages
 
 
@@ -175,11 +222,35 @@ def _translate_tool_choice(choice: Any) -> Any:
     return choice
 
 
+def _deep_merge_dict(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for k, v in extra.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge_dict(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _resolve_thinking_dialect(dialect: ThinkingDialect, backend: BackendKind) -> ThinkingDialect:
+    if dialect != "auto":
+        return dialect
+    if backend in ("sglang", "vllm"):
+        return "qwen"
+    if backend == "openai_chat":
+        return "openai_effort"
+    return "none"
+
+
 def build_chat_payload(
     req: dict[str, Any],
     *,
     backend: BackendKind,
     model_override: str = "",
+    thinking_dialect: ThinkingDialect = "auto",
+    tool_choice_when_thinking: ToolChoiceWhenThinking = "preserve",
+    tool_image_mode: ToolImageMode = "inline",
+    upstream_extra_body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a `/v1/chat/completions` payload from a resolved Responses request."""
     model = str(req.get("model") or model_override or "").strip()
@@ -188,17 +259,28 @@ def build_chat_payload(
 
     body: dict[str, Any] = {
         "model": model,
-        "messages": responses_to_chat_messages(req),
+        "messages": responses_to_chat_messages(req, tool_image_mode=tool_image_mode),
         "stream": bool(req.get("stream", False)),
     }
     if body["stream"]:
         body["stream_options"] = {"include_usage": True}
 
+    reasoning = req.get("reasoning")
+    effort = (
+        reasoning["effort"].strip().lower()
+        if isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str)
+        else ""
+    )
+    enable_thinking = bool(effort) and effort not in ("none", "off")
+
     tools = responses_to_chat_tools(req.get("tools"))
     if tools:
         body["tools"] = tools
         if "tool_choice" in req and req["tool_choice"] is not None:
-            body["tool_choice"] = _translate_tool_choice(req["tool_choice"])
+            tc = _translate_tool_choice(req["tool_choice"])
+            if tool_choice_when_thinking == "auto" and enable_thinking and tc == "required":
+                tc = "auto"
+            body["tool_choice"] = tc
         if "parallel_tool_calls" in req and req["parallel_tool_calls"] is not None:
             body["parallel_tool_calls"] = bool(req["parallel_tool_calls"])
 
@@ -209,14 +291,23 @@ def build_chat_payload(
     if req.get("top_p") is not None:
         body["top_p"] = req["top_p"]
 
-    reasoning = req.get("reasoning")
-    if isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
-        effort = reasoning["effort"].strip().lower()
-        enable_thinking = effort not in ("none", "off", "")
-        if backend in ("sglang", "vllm"):
+    if effort:
+        eff_dialect = _resolve_thinking_dialect(thinking_dialect, backend)
+        if eff_dialect == "qwen":
             body["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
-        elif backend == "openai_chat" and effort:
+        elif eff_dialect == "hybrid":
+            body["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
+            # Omit reasoning_effort when thinking is off so strict vLLM/SGLang enums
+            # (which only accept low|medium|high) never return HTTP 422.
+            if enable_thinking:
+                body["reasoning_effort"] = effort
+        elif eff_dialect == "openai_effort":
             body["reasoning_effort"] = effort
+        elif eff_dialect == "glm":
+            body["thinking"] = {"type": "enabled" if enable_thinking else "disabled"}
+
+    if upstream_extra_body:
+        body = _deep_merge_dict(body, upstream_extra_body)
 
     return body
 
@@ -468,8 +559,14 @@ class ResponsesStreamAssembler:
     def feed_chat_chunk(self, chunk: dict[str, Any]) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
         usage = chunk.get("usage")
+        timings = chunk.get("timings") if isinstance(chunk.get("timings"), dict) else None
         if isinstance(usage, dict):
-            self._usage = _map_usage(usage)
+            self._usage = _map_usage(usage, timings=timings)
+        elif timings is not None and self._usage is not None:
+            cache_n = int(timings.get("cache_n") or 0)
+            details = self._usage.setdefault("input_tokens_details", {"cached_tokens": 0})
+            if cache_n > int(details.get("cached_tokens") or 0):
+                details["cached_tokens"] = cache_n
 
         choices = chunk.get("choices")
         if not isinstance(choices, list) or not choices:
@@ -601,12 +698,22 @@ class ResponsesStreamAssembler:
         return events
 
 
-def _map_usage(chat_usage: dict[str, Any]) -> dict[str, Any]:
+def _map_usage(
+    chat_usage: dict[str, Any], *, timings: dict[str, Any] | None = None
+) -> dict[str, Any]:
     prompt_tokens = int(chat_usage.get("prompt_tokens") or 0)
     completion_tokens = int(chat_usage.get("completion_tokens") or 0)
     total_tokens = int(chat_usage.get("total_tokens") or (prompt_tokens + completion_tokens))
     prompt_details = chat_usage.get("prompt_tokens_details") or {}
-    cached_tokens = int(prompt_details.get("cached_tokens") or 0)
+    cached_candidates = (
+        prompt_details.get("cached_tokens"),
+        chat_usage.get("prompt_cache_hit_tokens"),
+        chat_usage.get("cached_tokens"),
+        timings.get("cache_n") if timings else None,
+    )
+    cached_tokens = next(
+        (int(v) for v in cached_candidates if isinstance(v, (int, float)) and v > 0), 0
+    )
     comp_details = chat_usage.get("completion_tokens_details") or {}
     reasoning_tokens = int(comp_details.get("reasoning_tokens") or 0)
     return {

@@ -178,11 +178,16 @@ uv run herlive-gateway serve \
 
 Supported `--backend` values: `sglang`, `vllm`, `strata`, `openai_chat`, `openai_responses`.
 
-### Upstream Engine Prerequisites
+### Upstream Engine Prerequisites & Dialect Controls
 
 - **SGLang**: keep RadixAttention enabled (do not pass `--disable-radix-cache`); configure `--tool-call-parser` and `--reasoning-parser` matching your model.
 - **vLLM**: enable `--enable-prefix-caching`, `--enable-auto-tool-choice`, `--tool-call-parser`, and `--reasoning-parser` (and keep Multimodal Processor Cache enabled).
 - **Port & Auth**: pick a free port (avoid colliding with upstream or JupyterLab `8888`), keep `HERLIVE_GATEWAY_API_KEY` separate from `HERLIVE_GATEWAY_UPSTREAM_API_KEY`, and run under `systemd`/`tmux` on remote hosts.
+- **Optional Dialect Overrides** (all configurable via env vars or CLI flags):
+  - `HERLIVE_GATEWAY_THINKING_DIALECT`: `auto` (default), `qwen` (`chat_template_kwargs.enable_thinking`), `hybrid` (`enable_thinking` + `reasoning_effort` on thinking turns — preserves `low`/`medium`/`high` without sending invalid `none` to strict enums), `openai_effort`, `glm` (`thinking.type`), or `none`.
+  - `HERLIVE_GATEWAY_TOOL_CHOICE_WHEN_THINKING`: `preserve` (default) or `auto` (downgrades `tool_choice="required"` to `"auto"` on thinking turns when vLLM/SGLang constrained decoding conflicts with `<think>`).
+  - `HERLIVE_GATEWAY_TOOL_IMAGE_MODE`: `inline` (default for modern vLLM/SGLang) or `user_followup` (splits tool-result images into a follow-up `user` message after the tool batch for strict Chat Completions servers).
+  - `HERLIVE_GATEWAY_UPSTREAM_EXTRA_JSON`: optional JSON object deep-merged into upstream payloads (e.g. `'{"chat_template_kwargs":{"thinking_budget":512}}'`).
 
 ### Run the Built-In Conformance & Latency Checker
 

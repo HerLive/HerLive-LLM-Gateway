@@ -54,6 +54,10 @@ async def stream_chat_backend_as_responses(
         {**req, "stream": True},
         backend=cfg.backend,
         model_override=cfg.model,
+        thinking_dialect=cfg.thinking_dialect,
+        tool_choice_when_thinking=cfg.tool_choice_when_thinking,
+        tool_image_mode=cfg.tool_image_mode,
+        upstream_extra_body=cfg.upstream_extra_body,
     )
     prompt_cache_status = None
     if resolution.abs_prefix_items is not None or resolution.inherited_items > 0:
@@ -153,6 +157,10 @@ async def complete_chat_backend_as_responses(
         {**req, "stream": True},
         backend=cfg.backend,
         model_override=cfg.model,
+        thinking_dialect=cfg.thinking_dialect,
+        tool_choice_when_thinking=cfg.tool_choice_when_thinking,
+        tool_image_mode=cfg.tool_image_mode,
+        upstream_extra_body=cfg.upstream_extra_body,
     )
     prompt_cache_status = None
     if resolution.abs_prefix_items is not None or resolution.inherited_items > 0:
@@ -226,6 +234,8 @@ def build_strata_passthrough_body(
         out["model"] = cfg.model
     # Gateway owns prefix snapshot storage on the client-facing edge; upstream Strata
     # receives the reconstructed full input and pins its KV checkpoint at `abs_prefix_items`.
+    raw_pc = out.get("prompt_cache")
+    prompt_cache_obj = raw_pc if isinstance(raw_pc, dict) else None
     out["store"] = False
     out.pop("previous_response_id", None)
     out.pop("strata_prefix", None)
@@ -247,6 +257,12 @@ def build_strata_passthrough_body(
                 out["strata_evict"] = kv_comp.to_strata_evict_dict()
             else:
                 out["kv_compression"] = kv_comp.to_canonical_dict()
+    elif cfg.backend == "openai_responses":
+        pc_key = prompt_cache_obj.get("key") if prompt_cache_obj else None
+        if isinstance(pc_key, str) and pc_key and "prompt_cache_key" not in out:
+            out["prompt_cache_key"] = pc_key
+    if cfg.upstream_extra_body:
+        out.update(cfg.upstream_extra_body)
     return out
 
 

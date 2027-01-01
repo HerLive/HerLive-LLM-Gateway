@@ -125,12 +125,12 @@ Any implementation can verify compliance in one command with `herlive-gateway ch
 
 ## 4. Quick Start
 
-> **Co-location rule**: Always run `herlive-gateway` on the **same host** as your inference engine (over `127.0.0.1` loopback). Running the gateway on your laptop over WAN defeats delta prefix caching because full historical images would still cross the network.
+> **Placement rule**: Always run `herlive-gateway` on the **same host** (`127.0.0.1` loopback) or a **same-LAN / same-VPC (`< 1 ms`)** node next to your inference engine. Running the gateway on your laptop over WAN defeats delta prefix caching because full historical images would still cross the network.
 
-### Option A: Prebuilt Docker Image (Recommended)
+### Option A: Prebuilt Public Docker Image (Recommended — No Login Required)
 
 ```bash
-# Linux GPU host (--network host gives zero-overhead 127.0.0.1 loopback to SGLang/vLLM)
+# Linux GPU host (--network host gives zero-overhead 127.0.0.1 loopback; also works with same-LAN internal IPs)
 docker run -d --name herlive-gateway --restart unless-stopped \
   --network host \
   -e HERLIVE_GATEWAY_HOST=127.0.0.1 \

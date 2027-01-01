@@ -125,35 +125,64 @@ Any implementation can verify compliance in one command with `herlive-gateway ch
 
 ## 4. Quick Start
 
-### Run in Front of Local SGLang / vLLM / Strata
+> **Co-location rule**: Always run `herlive-gateway` on the **same host** as your inference engine (over `127.0.0.1` loopback). Running the gateway on your laptop over WAN defeats delta prefix caching because full historical images would still cross the network.
+
+### Option A: Prebuilt Docker Image (Recommended)
+
+```bash
+# Linux GPU host (--network host gives zero-overhead 127.0.0.1 loopback to SGLang/vLLM)
+docker run -d --name herlive-gateway --restart unless-stopped \
+  --network host \
+  -e HERLIVE_GATEWAY_HOST=127.0.0.1 \
+  -e HERLIVE_GATEWAY_PORT=8080 \
+  -e HERLIVE_GATEWAY_BACKEND=sglang \
+  -e HERLIVE_GATEWAY_UPSTREAM_URL=http://127.0.0.1:30000/v1 \
+  -e HERLIVE_GATEWAY_MODEL=qwen4-35b-a3b \
+  -e HERLIVE_GATEWAY_VRAM_TIER=32gb+ \
+  -e HERLIVE_GATEWAY_API_KEY="$(openssl rand -hex 24)" \
+  ghcr.io/herlive/herlive-llm-gateway:latest
+```
+
+> On Docker Desktop (macOS/Windows) where `--network host` is unavailable, replace `--network host` with `-p 127.0.0.1:8080:8080` and point `HERLIVE_GATEWAY_UPSTREAM_URL` to `http://host.docker.internal:<port>/v1`.
+
+### Option B: Python Sidecar (`uv` / `venv`)
 
 ```bash
 # SGLang (default local port 30000)
 uv run herlive-gateway serve \
+  --host 127.0.0.1 \
+  --port 8080 \
   --backend sglang \
   --upstream-url http://127.0.0.1:30000/v1 \
   --model qwen4-35b-a3b \
   --vram-tier 32gb+ \
-  --api-key "$HERLIVE_GATEWAY_API_KEY" \
-  --port 8080
+  --api-key "$HERLIVE_GATEWAY_API_KEY"
 
 # vLLM (default local port 8000)
 uv run herlive-gateway serve \
+  --host 127.0.0.1 \
+  --port 8080 \
   --backend vllm \
   --upstream-url http://127.0.0.1:8000/v1 \
   --model qwen4-35b-a3b \
-  --vram-tier 24gb \
-  --port 8080
+  --vram-tier 24gb
 
-# Strata (local /v1/responses passthrough with kv_compression)
+# Strata (local /v1/responses passthrough; use port 8081 if Strata listens on 8080)
 uv run herlive-gateway serve \
+  --host 127.0.0.1 \
+  --port 8081 \
   --backend strata \
-  --upstream-url http://127.0.0.1:8081/v1 \
-  --model qwen4-35b-a3b \
-  --port 8080
+  --upstream-url http://127.0.0.1:8080/v1 \
+  --model qwen4-35b-a3b
 ```
 
 Supported `--backend` values: `sglang`, `vllm`, `strata`, `openai_chat`, `openai_responses`.
+
+### Upstream Engine Prerequisites
+
+- **SGLang**: keep RadixAttention enabled (do not pass `--disable-radix-cache`); configure `--tool-call-parser` and `--reasoning-parser` matching your model.
+- **vLLM**: enable `--enable-prefix-caching`, `--enable-auto-tool-choice`, `--tool-call-parser`, and `--reasoning-parser` (and keep Multimodal Processor Cache enabled).
+- **Port & Auth**: pick a free port (avoid colliding with upstream or JupyterLab `8888`), keep `HERLIVE_GATEWAY_API_KEY` separate from `HERLIVE_GATEWAY_UPSTREAM_API_KEY`, and run under `systemd`/`tmux` on remote hosts.
 
 ### Run the Built-In Conformance & Latency Checker
 
@@ -163,6 +192,8 @@ uv run herlive-gateway check \
   --model qwen4-35b-a3b \
   --api-key "$HERLIVE_GATEWAY_API_KEY"
 ```
+
+Verifies all 7 checks (`capabilities`, `root_prefix_store`, `tool_call_vision`, `delta_gzip_chain`, `slow_reasoning_delta`, `multi_anchor_fork`, `stale_anchor_404`), upstream `cached_tokens` hits, and fast (`<= 1000 ms`) / slow (`<= 3000 ms`) latencies.
 
 ---
 

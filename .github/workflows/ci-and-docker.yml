@@ -1,0 +1,100 @@
+name: CI & Docker Image
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Push multi-arch image to GHCR (and optional Aliyun ACR mirror)"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked
+      - run: uv run ruff check src tests
+      - run: uv run pytest -q
+
+  docker:
+    needs: test
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Compute image tags
+        id: meta
+        env:
+          OWNER: ${{ github.repository_owner }}
+          SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          ACR_IMAGE: ${{ secrets.ALIYUN_ACR_IMAGE }}
+        run: |
+          owner_lc="$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')"
+          short_sha="${SHA:0:9}"
+          ghcr_base="ghcr.io/${owner_lc}/herlive-llm-gateway"
+          tags=("${ghcr_base}:latest" "${ghcr_base}:sha-${short_sha}")
+          if [ "$REF_TYPE" = "tag" ]; then
+            tags+=("${ghcr_base}:${REF_NAME}")
+          fi
+          if [ -n "$ACR_IMAGE" ]; then
+            tags+=("${ACR_IMAGE}:latest" "${ACR_IMAGE}:sha-${short_sha}")
+            if [ "$REF_TYPE" = "tag" ]; then
+              tags+=("${ACR_IMAGE}:${REF_NAME}")
+            fi
+            echo "acr_registry=${ACR_IMAGE%%/*}" >> "$GITHUB_OUTPUT"
+          fi
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "${tags[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        if: ${{ github.event_name == 'push' || inputs.push }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to optional Aliyun ACR mirror
+        if: ${{ (github.event_name == 'push' || inputs.push) && steps.meta.outputs.acr_registry != '' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.meta.outputs.acr_registry }}
+          username: ${{ secrets.ALIYUN_ACR_USERNAME }}
+          password: ${{ secrets.ALIYUN_ACR_PASSWORD }}
+
+      - name: Build and push multi-arch Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' || inputs.push }}
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.description=HerLive LLM Gateway (Live Responses Extension v1)

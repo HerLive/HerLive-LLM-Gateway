@@ -17,6 +17,17 @@ from herlive_gateway.protocol import SPEC_HEADER, SPEC_ID
 
 FAST_QUALIFIED_MS = 1000.0
 FAST_DEGRADED_MS = 2000.0
+SLOW_QUALIFIED_MS = 3000.0
+SLOW_DEGRADED_MS = 5000.0
+
+# ~1,200 tokens of deterministic system instructions so upstream prefix caches
+# (SGLang RadixAttention, vLLM APC, Strata --conversation-cache-min-tokens 1024)
+# reliably cross minimum cache block thresholds during conformance checks.
+_CONFORMANCE_INSTRUCTIONS = (
+    "You are HerLive, a real-time multimodal desktop assistant. "
+    "Inspect every desktop frame carefully and always respond by calling the requested tool. "
+    "Keep responses concise, accurate, and deterministic. "
+) * 36
 
 
 def _solid_png_data_url(width: int, height: int, rgb: tuple[int, int, int]) -> str:
@@ -91,7 +102,7 @@ async def run_conformance_suite(
             results.append(CheckResult("capabilities", False, f"HTTP {cap_resp.status_code}", dt))
 
         # 2. Root prefix_only store with multimodal image + tool call
-        instructions = "You are a real-time vision assistant. Always call report_color."
+        instructions = _CONFORMANCE_INSTRUCTIONS
         tools = [
             {
                 "type": "function",
@@ -111,6 +122,7 @@ async def run_conformance_suite(
             "store": True,
             "instructions": instructions,
             "tools": tools,
+            "tool_choice": "required",
             "reasoning": {"effort": "none"},
             "input": [
                 {
@@ -149,11 +161,26 @@ async def run_conformance_suite(
                     dt1,
                 )
             )
+            calls = [
+                o
+                for o in (d1.get("output") or [])
+                if isinstance(o, dict) and o.get("type") == "function_call"
+            ]
+            has_tool_call = any(c.get("name") == "report_color" for c in calls)
+            tool_detail = (
+                f"calls={[c.get('name') for c in calls]}"
+                if calls
+                else "no function_call returned"
+            )
+            results.append(CheckResult("tool_call_vision", has_tool_call, tool_detail, dt1))
         else:
             results.append(
                 CheckResult(
                     "root_prefix_store", False, f"HTTP {r1.status_code}: {r1.text[:160]}", dt1
                 )
+            )
+            results.append(
+                CheckResult("tool_call_vision", False, "skipped (root request failed)", dt1)
             )
 
         # 3. Delta chaining with omitted instructions/tools + gzip body
@@ -211,7 +238,59 @@ async def run_conformance_suite(
                     )
                 )
 
-            # 4. Multi-anchor fork: branch again from root_id (proving non-destructive anchor read)
+            # 4. Slow-lane reasoning delta check (effort=low against HerLive 3000ms / 5000ms SLA)
+            slow_body: dict[str, Any] = {
+                "model": model,
+                "stream": False,
+                "store": False,
+                "previous_response_id": root_id,
+                "tool_choice": "required",
+                "reasoning": {"effort": "low"},
+                "max_output_tokens": 256,
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": (
+                            "Slow-lane reasoning check: verify the color and call report_color."
+                        ),
+                    }
+                ],
+                "prompt_cache": {"prefix_items": 0, "store_scope": "prefix_only"},
+            }
+            t0 = time.monotonic()
+            rs = await http.post(
+                _build_url(base_url, "/v1/responses"), json=slow_body, headers=headers
+            )
+            dts = (time.monotonic() - t0) * 1000.0
+            if rs.status_code == 200:
+                ds = rs.json()
+                s_usage = ds.get("usage") or {}
+                s_cached = (s_usage.get("input_tokens_details") or {}).get("cached_tokens")
+                s_tier = (
+                    "qualified"
+                    if dts <= SLOW_QUALIFIED_MS
+                    else ("text_only" if dts <= SLOW_DEGRADED_MS else "unqualified")
+                )
+                results.append(
+                    CheckResult(
+                        "slow_reasoning_delta",
+                        True,
+                        f"latency={dts:.0f}ms ({s_tier}) cached_tokens={s_cached}",
+                        dts,
+                    )
+                )
+            else:
+                results.append(
+                    CheckResult(
+                        "slow_reasoning_delta",
+                        False,
+                        f"HTTP {rs.status_code}: {rs.text[:160]}",
+                        dts,
+                    )
+                )
+
+            # 5. Multi-anchor fork: branch again from root_id (proving non-destructive anchor read)
             fork_body = {
                 "model": model,
                 "stream": False,

@@ -133,18 +133,30 @@ async def test_sglang_gateway_passes_full_conformance_suite() -> None:
             api_key="secret-token",
             client=client,
         )
-        assert len(results) == 5
+        assert len(results) == 7
         assert all(r.passed for r in results), [(r.name, r.passed, r.detail) for r in results]
+        assert {r.name for r in results} == {
+            "capabilities",
+            "root_prefix_store",
+            "tool_call_vision",
+            "delta_gzip_chain",
+            "slow_reasoning_delta",
+            "multi_anchor_fork",
+            "stale_anchor_404",
+        }
 
     # Turn 2 (delta) expanded full history (system + Frame 1 + Committed delta + Volatile L3)
-    assert len(captured) == 3
+    assert len(captured) == 4
     turn1_msgs = captured[0]["messages"]
     turn2_msgs = captured[1]["messages"]
     assert turn1_msgs[0] == turn2_msgs[0]  # byte-identical system prompt
     assert turn1_msgs[1] == turn2_msgs[1]  # byte-identical Frame 1 image message
     assert len(turn2_msgs) == 4
-    # Turn 3 (fork from Turn 1) reconstructed only system + Frame 1 + Branch L3
+    # Turn 3 (slow reasoning from Turn 1) enabled thinking and reused root prefix
+    assert captured[2].get("chat_template_kwargs") == {"enable_thinking": True}
     assert len(captured[2]["messages"]) == 3
+    # Turn 4 (fork from Turn 1) reconstructed only system + Frame 1 + Branch L3
+    assert len(captured[3]["messages"]) == 3
     await upstream.aclose()
 
 

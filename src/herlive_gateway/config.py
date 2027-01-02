@@ -33,7 +33,7 @@ class GatewayConfig:
     max_request_bytes: int = 64 * 1024 * 1024
     upstream_timeout_s: float = 120.0
     max_l2_images: int | None = None
-    max_live_image_dim: int = 1248
+    max_live_image_dim: int = 1920
     strata_legacy_wire: bool = False
     thinking_dialect: ThinkingDialect = "auto"
     tool_choice_when_thinking: ToolChoiceWhenThinking = "preserve"

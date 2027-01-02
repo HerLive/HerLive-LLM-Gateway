@@ -59,7 +59,7 @@ Compliant servers SHOULD expose `GET /v1/capabilities` (using the same authentic
   "recommended_context": {
     "eviction_mode": "client_compaction",
     "max_l2_images": 16,
-    "max_live_image_dim": 1248
+    "max_live_image_dim": 1920
   }
 }
 ```
